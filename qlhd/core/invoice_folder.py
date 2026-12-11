@@ -44,6 +44,7 @@ K_LAST = "tmhd_lan_quet"
 K_EVERY = "tmhd_phut_quet"               # tự quét bao nhiêu phút một lần khi phần mềm đang mở (riêng từng máy)
 EVERY_DEFAULT = 3
 K_SCANNED = {"ra": "tmhd_da_quet_ra", "vao": "tmhd_da_quet_vao"}   # thư mục đã quét lần đầu (đổi thư mục = lần đầu)
+K_DECIDED = "hd_quyet_dinh_tep:"         # + chiều:tên file — bỏ qua / giữ số liệu, DÙNG CHUNG (đi theo đồng bộ)
 K_SUMMARY = "tmhd_ket_qua"              # JSON tóm tắt lần quét gần nhất (cho dòng báo trên Tổng quan)
 
 # trạng thái một file trong bảng TepDaQuet
@@ -59,6 +60,8 @@ F_OPEN = (F_REVIEW, F_CONFLICT)         # còn chờ nhân viên (thẻ Cần xe
 
 SRC_XML, SRC_PDF, SRC_GEMINI, SRC_GEMINI_OK = "XML", "PDF", "Gemini", "Gemini (đã soát)"
 NOTE_SKIP = "Nhân viên bỏ qua"
+MISSING_XML = ("Thiếu file XML cùng tên: phần mềm chỉ đọc số liệu từ XML. Tải file XML của hóa đơn này về cùng thư "
+               "mục, đặt cùng tên với file PDF.")
 NOTE_KEEP = "Giữ số liệu trong phần mềm"     # nhân viên đã rà soát số liệu khác: giữ của phần mềm, không báo lại
 GEMINI_RETRY_WAIT = 30       # giây chờ trước khi thử lại khi Gemini báo vượt hạn mức / quá tải
 GEMINI_PARALLEL = 3          # số file gửi Gemini cùng lúc (gói miễn phí giới hạn số lần gọi mỗi phút)
@@ -379,6 +382,31 @@ class InvoiceFolders:
                 return root / rel
         return None
 
+    def both_files(self, kind: str, inv) -> list[Path]:
+        """Bộ file gốc của hóa đơn trên máy này (11/12/2026: mỗi hóa đơn tải về 2 file cùng tên, PDF và XML):
+        PDF / ảnh trước, XML sau. Tìm cả file cùng tên nằm cạnh file chính dù chưa ghi là tệp kèm."""
+        out: list[Path] = []
+        main = self.resolve(kind, inv)
+        if main is not None:
+            out.append(main)
+        inv = dict(inv)
+        root = self.root(kind)
+        for rel in json.loads(inv.get("TepKem") or "[]") if inv.get("TepKem") else []:
+            if root and (root / rel).exists():
+                out.append(root / rel)
+        if main is not None:
+            for ext in (".pdf", ".PDF", ".xml", ".XML"):
+                q = main.with_suffix(ext)
+                if q.exists() and all(q.resolve() != x.resolve() for x in out):
+                    out.append(q)
+        seen, uniq = set(), []
+        for x in out:
+            k = str(x.resolve()).lower()
+            if k not in seen:
+                seen.add(k)
+                uniq.append(x)
+        return sorted(uniq, key=lambda x: x.suffix.lower() == ".xml")
+
     def view_file(self, kind: str, inv) -> Path | None:
         """Tệp nên mở để xem: PDF / ảnh đi kèm nếu có, không thì tệp chính."""
         return self.companion(kind, inv) or self.resolve(kind, inv)
@@ -456,15 +484,49 @@ class InvoiceFolders:
                     out.setdefault(n, r["Ma"])
         return out
 
+    @staticmethod
+    def _decision_key(kind: str, rel: str) -> str:
+        return f"{K_DECIDED}{kind}:{Path(rel).name.lower()}"
+
+    def shared_decisions(self, kind: str) -> dict[str, tuple[str, str]]:
+        """Quyết định bỏ qua / giữ số liệu của nhân viên trên bất kỳ máy nào (đi theo gói đồng bộ): tên file (chữ
+        thường) -> (trạng thái, ghi chú). Máy khác quét thư mục của mình cũng bỏ qua file đó, không báo lại."""
+        pre = f"{K_DECIDED}{kind}:"
+        out = {}
+        for r in self.db.query("SELECT Khoa, GiaTri FROM CaiDat WHERE Khoa LIKE ? AND GiaTri IS NOT NULL",
+                               (pre + "%",)):
+            try:
+                d = json.loads(r["GiaTri"])
+                out[r["Khoa"][len(pre):]] = (d["tt"], d.get("gc") or "")
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
     def skip_known(self, kind: str) -> int:
         """Trước khi quét: file mới mà tên file đã có trong phần mềm thì bỏ qua luôn, không đọc (chỉ ghi nhận nơi
-        chứa file). Chủ phần mềm chốt 27/11/2026: chỉ quét file có tên mới; tên file đã có hoặc dữ liệu trùng thì bỏ qua."""
+        chứa file). Chủ phần mềm chốt 27/11/2026: chỉ quét file có tên mới; tên file đã có hoặc dữ liệu trùng thì bỏ qua.
+        11/12/2026: tên file đi theo hóa đơn qua gói đồng bộ, nên máy nhận đồng bộ (VD máy Giám đốc) quét thư mục
+        của mình chỉ gắn nơi chứa file, không đọc lại, không cảnh báo lại; file đang ở Cần xem mà nay đã có hóa đơn
+        (máy kế toán đã nhập) cũng thôi báo. File nhân viên máy khác đã bỏ qua / giữ số liệu: máy này cũng bỏ qua."""
         names = self.known_names(kind)
+        decided = self.shared_decisions(kind)
         n = 0
-        for rel, full in self.new_files(kind):
-            ma = names.get(Path(rel).name.lower())
+        todo = list(self.new_files(kind))
+        new = {rel for rel, _ in todo}
+        for rel, r in self._rows(kind).items():
+            if rel not in new and r["TrangThai"] in F_OPEN:
+                full = self.full_path(kind, rel)
+                if full is not None:
+                    todo.append((rel, str(full)))
+        for rel, full in todo:
+            name = Path(rel).name.lower()
+            ma = names.get(name)
             if ma:
                 self._mark(kind, rel, full, F_EXISTS, ma, note="Tên file đã có trong phần mềm: bỏ qua, không đọc")
+                n += 1
+            elif name in decided:
+                st, note = decided[name]
+                self._mark(kind, rel, full, st if st in (F_SKIP, F_EXISTS) else F_SKIP, note=note or NOTE_SKIP)
                 n += 1
         if n:
             self.db.conn.commit()
@@ -522,7 +584,7 @@ class InvoiceFolders:
     @staticmethod
     def read(kind: str, files: list[tuple[str, str]], gemini=None, *, use_gemini: bool = True,
              cache: dict | None = None, known: set | None = None, force_gemini: bool = False,
-             progress=None) -> list[Item]:
+             progress=None, xml_only: bool = True) -> list[Item]:
         """Đọc các file, ghép XML với PDF / ảnh cùng hóa đơn.
         - XML: số liệu lấy từ XML (chính xác nhất), không gửi Gemini để đọc.
         - PDF / ảnh không đi kèm XML: gửi Gemini đọc (trừ hóa đơn đã có trong phần mềm — known), lấy thêm lớp chữ
@@ -597,6 +659,19 @@ class InvoiceFolders:
 
         # Gửi Gemini song song vài file một lúc (mỗi file Gemini đọc mất vài chục giây): quét nhanh hơn nhiều lần.
         gem_results: dict[str, object] = {}
+        if xml_only and not force_gemini:
+            # 11/12/2026: chỉ đọc XML (chuẩn nhất). PDF / ảnh chỉ là bản xem, đi kèm XML cùng tên; không đọc lớp chữ
+            # PDF, không nhờ AI đọc
+            need_gem, rest = [], need_gem
+            for rel, path in rest:
+                stem = (str(Path(rel).parent), Path(rel).stem.lower())
+                if stem in by_stem and by_stem[stem].data:
+                    by_stem[stem].kem.append(rel)
+                    continue
+                it = new_item(rel, path)
+                it.error = MISSING_XML
+                items.append(it)
+            return items
         ask_list = [(r, p) for r, p in need_gem if wants_gemini(r, p)] if gemini is not None and use_gemini else []
         if ask_list:
             import concurrent.futures as cf
@@ -726,6 +801,10 @@ class InvoiceFolders:
             if not mst:
                 return None
             rows = [r for r in rows if _mst(r["MaThueNCC"]) == mst]
+        day = str(values.get("NgayXuatHD" if kind == "ra" else "NgayNhanHD") or "")[:10]
+        if day:          # khác ngày là hóa đơn khác (số hóa đơn chạy lại mỗi năm)
+            col = "NgayXuatHD" if kind == "ra" else "NgayNhanHD"
+            rows = [r for r in rows if not r[col] or str(r[col])[:10] == day]
         kh = _sym(values.get("KyHieuHD"))
         exact = [r for r in rows if _sym(r["KyHieuHD"]) == kh]
         if len(exact) == 1:
@@ -825,6 +904,9 @@ class InvoiceFolders:
         else:
             values["MaHopDong"] = m.ma or None
         values["_GoiY"] = list(m.goi_y or [])
+        fake = dupl.fake_invoices(self.db, kind, values)
+        if fake:
+            return f"{dupl.FAKE_TITLE}: " + fake[0] + ". Không nhập: kiểm tra lại với XML, sửa hoặc xóa bản sai."
         check = dupl.out_invoices if kind == "ra" else dupl.in_invoices
         found = check(self.db, values)
         if found:
@@ -884,6 +966,9 @@ class InvoiceFolders:
                 if it.offline:                        # mất kết nối Gemini: chưa ghi nhớ, lần quét sau đọc lại
                     res["cho_gemini"] += 1
                     continue
+                if it.error == MISSING_XML and self._join_xml_sibling(kind, it):
+                    res["co_san"] += 1
+                    continue
                 self._mark(kind, it.rel, it.path, F_REVIEW, note=it.error or "Không đọc được",
                            data={"not_invoice": True} if it.not_invoice else None)
                 res["can_xem"] += 1
@@ -903,11 +988,24 @@ class InvoiceFolders:
                                note=f"Cùng hóa đơn với {Path(inv['TepTuongDoi']).name}", data=raw)
                     res["co_san"] += 1
                     continue
-                kept = old.get("GhiChu") == NOTE_KEEP and old.get("MaHoaDon") == inv["Ma"] and not user_asked
+                kept = old.get("GhiChu") == NOTE_KEEP and old.get("MaHoaDon") in (None, inv["Ma"]) and not user_asked
                 diff = [] if kept else self.diff(kind, inv, values)
                 if kept:
                     self._mark(kind, it.rel, it.path, F_EXISTS, inv["Ma"], note=NOTE_KEEP, data=raw)
                     res["co_san"] += 1
+                    continue
+                money = [d for d in diff if d[0] in dupl.MONEY_FIELDS]
+                if money:
+                    # 11/12/2026: cùng số, ngày, MST, tên đơn vị phát hành mà khác số tiền: hóa đơn khống (hoặc số
+                    # liệu cũ nhập sai). Cảnh báo ngay, không nhập; nhân viên đối chiếu XML rồi sửa / xóa bản sai
+                    self._mark(kind, it.rel, it.path, F_CONFLICT, inv["Ma"],
+                               note=f"{dupl.FAKE_TITLE}: cùng số, ngày, MST, tên đơn vị phát hành với hóa đơn trong "
+                                    "phần mềm mà khác số tiền ("
+                                    + "; ".join(f"{label} trong phần mềm {a} ≠ file XML {b}" for _c, label, a, b in money)
+                                    + "). Không nhập: kiểm tra lại, sửa hoặc xóa bản sai.",
+                               data=_dump(values, notes, it))
+                    res["lech"] += 1
+                    res["can_xem"] += 1
                     continue
                 if diff:
                     # 27/11/2026: hóa đơn đã có thì bỏ qua (giữ số liệu trong phần mềm), không đưa vào Cần xem
@@ -971,6 +1069,23 @@ class InvoiceFolders:
             return None
         return values
 
+    def _join_xml_sibling(self, kind: str, it: Item) -> bool:
+        """PDF / ảnh đến sau file XML cùng tên đã quét trước: gắn làm tệp kèm của hóa đơn đó."""
+        stem = (str(Path(it.rel).parent), Path(it.rel).stem.lower())
+        for rel, r in self._rows(kind).items():
+            if rel.lower().endswith(".xml") and r["MaHoaDon"] \
+                    and (str(Path(rel).parent), Path(rel).stem.lower()) == stem:
+                inv = self.db.get(TABLE[kind], r["MaHoaDon"])
+                if inv is not None and not inv["DaXoa"]:
+                    kem = json.loads(inv["TepKem"]) if inv["TepKem"] else []
+                    if it.rel not in kem:
+                        with self.db.auto():
+                            self.db.update(TABLE[kind], inv["Ma"], {"TepKem": json.dumps(kem + [it.rel],
+                                                                                         ensure_ascii=False)})
+                self._mark(kind, it.rel, it.path, F_COMPANION, r["MaHoaDon"], note=f"Cùng hóa đơn với {Path(rel).name}")
+                return True
+        return False
+
     def apply_file_values(self, kind: str, rel: str) -> list[tuple[str, str, str, str]]:
         """File có số liệu khác hóa đơn trong phần mềm: nhân viên chọn cập nhật theo file (đã xác nhận cũ → mới)."""
         r = self._rows(kind).get(rel)
@@ -1015,6 +1130,12 @@ class InvoiceFolders:
 
     def set_status(self, kind: str, rels: list[str], status: str, ma: str | None = None, note: str | None = None) -> None:
         for rel in rels:
+            # nhân viên bỏ qua / giữ số liệu phần mềm: ghi vào cài đặt dùng chung để máy khác cũng không báo lại
+            if status == F_SKIP or note == NOTE_KEEP:
+                self.db.set_setting(self._decision_key(kind, rel),
+                                    json.dumps({"tt": status, "gc": note or ""}, ensure_ascii=False))
+            elif self.db.setting(self._decision_key(kind, rel)) is not None:
+                self.db.set_setting(self._decision_key(kind, rel), None)
             self.db.conn.execute("UPDATE TepDaQuet SET TrangThai = ?, MaHoaDon = COALESCE(?, MaHoaDon),"
                                  " GhiChu = ?, ThoiDiem = ? WHERE Chieu = ? AND DuongDan = ?",
                                  (status, ma, note, now_iso(), kind, rel))

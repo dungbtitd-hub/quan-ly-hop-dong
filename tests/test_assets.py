@@ -109,9 +109,13 @@ def test_invoice_lines_are_classified_and_feed_registers(company):
                                                ("Ốp lưng điện thoại", 2, 150_000), ("Phí thiết kế logo", 1, 2_000_000),
                                                ("Xăng RON95", 10, 23_000), ("Chiết khấu", 1, 100_000, "3")])
     lines = s.lines_of(ma)
-    assert [x["PhanLoai"] for x in lines] == ["TSCĐ", "CCDC", "Chưa phân loại", "Chi phí trong kỳ",
-                                              "Chưa phân loại"]
+    # 11/12/2026: không tự đưa vào sổ TSCĐ / CCDC: chỉ gợi ý nhóm, chờ kế toán chọn
+    assert [x["PhanLoai"] for x in lines] == ["Chưa phân loại", "Chưa phân loại", "Chưa phân loại",
+                                              "Chi phí trong kỳ", "Chưa phân loại"]
+    assert lines[0]["MaNhomDM"] and lines[1]["MaNhomDM"] and not s.assets()
     assert lines[-1]["ThanhTien"] == -100_000
+    s.set_line_class(lines[0]["Ma"], "TSCĐ", lines[0]["MaNhomDM"], 36)
+    s.set_line_class(lines[1]["Ma"], "CCDC", lines[1]["MaNhomDM"], 12)
     iphone = s.assets("TSCĐ")[0]
     assert (iphone["MaTS"], iphone["SoCTGhiTang"], iphone["SoKy"]) == ("TS001/2025", "GTTS00001", 36)
     r = register_row(iphone, 2025)
@@ -259,7 +263,9 @@ def test_close_year_needs_classification(company):
 
 def test_lines_and_assets_sync(company, tmp_path):
     kt, gd = company["kt"], company["gd"]
-    _xml_invoice(ContractService(kt.db), "7", "2025-08-15", [("Samsung Fold6 SM-F956B", 1, 26_283_333)])
+    ma = _xml_invoice(ContractService(kt.db), "7", "2025-08-15", [("Samsung Fold6 SM-F956B", 1, 26_283_333)])
+    ln = AssetService(kt.db).lines_of(ma)[0]
+    AssetService(kt.db).set_line_class(ln["Ma"], "CCDC", ln["MaNhomDM"], 36)      # kế toán chọn theo gợi ý
     s = SyncService(kt.db, kt.dir, kt.acc)
     s.export_package(tmp_path / "g.qlhd", "dongbo-2026", user=kt.user)
     d = SyncService(gd.db, gd.dir, gd.acc)
@@ -403,15 +409,29 @@ def test_unclear_lines_are_only_flagged_never_auto_picked(company):
     mixed = lines["Laptop và giấy vệ sinh"]
     assert mixed["PhanLoai"] == dm.CHUA_PHAN_LOAI and mixed["MaNhomDM"]       # chỉ gợi ý nhóm, không tự chọn
     assert lines["Thay lốp ô tô"]["PhanLoai"] == dm.CHI_PHI and lines["Thay lốp ô tô"]["MaNhomDM"] == "CP03"
-    assert lines["Máy chủ lưu trữ dữ liệu văn phòng"]["PhanLoai"] == dm.TSCD
+    server = lines["Máy chủ lưu trữ dữ liệu văn phòng"]
+    assert server["PhanLoai"] == dm.CHUA_PHAN_LOAI and server["MaNhomDM"]     # TSCĐ: chỉ gợi ý, chờ kế toán chọn
     flags = {r["TenHang"]: r["MaCanhBao"] for r in s.review_lines()}
-    assert flags["Laptop và giấy vệ sinh"] == "goi_y" and flags["Máy chiếu Epson"] == "nguong"
-    assert "Thay lốp ô tô" not in flags
-    before = dict(db.get("DongHoaDonDauVao", lines["Máy chiếu Epson"]["Ma"]))
-    assert s.confirm_lines([lines["Máy chiếu Epson"]["Ma"], mixed["Ma"]]) == 1     # dòng chưa phân loại: không xác nhận
-    after = db.get("DongHoaDonDauVao", lines["Máy chiếu Epson"]["Ma"])
-    assert after["PhanLoai"] == before["PhanLoai"] and after["TuDong"] == 0
-    assert "Máy chiếu Epson" not in {r["TenHang"] for r in s.review_lines()}
+    assert flags["Laptop và giấy vệ sinh"] == "goi_y" and flags["Máy chiếu Epson"] == "goi_y"
+    assert flags["Máy chủ lưu trữ dữ liệu văn phòng"] == "goi_y" and "Thay lốp ô tô" not in flags
+    assert not s.assets()                                                     # chưa tự đưa vào sổ nào
+    assert s.confirm_lines([lines["Máy chiếu Epson"]["Ma"], mixed["Ma"]]) == 0  # chờ phân loại: phải chọn, không xác nhận
+
+
+def test_old_auto_assets_go_back_to_pending(company):
+    db = company["kt"].db
+    cs, s = ContractService(db), AssetService(db)
+    ma = _xml_invoice(cs, "203", "2025-03-05", [("Máy chủ lưu trữ dữ liệu văn phòng", 1, 80_000_000),
+                                               ("Máy in laser", 1, 5_000_000)])
+    a, b = s.lines_of(ma)
+    with db.auto():                                     # bản cũ đã tự xếp vào sổ
+        db.update("DongHoaDonDauVao", a["Ma"], {"PhanLoai": dm.TSCD, "SoThang": 60, "TuDong": 1})
+    s._sync_asset(db.get("DongHoaDonDauVao", a["Ma"]), db.get("HoaDonDauVao", ma))
+    s.set_line_class(b["Ma"], "CCDC", b["MaNhomDM"], 12)                     # kế toán đã chọn: giữ
+    assert len(s.assets()) == 2
+    assert s.unpush_auto_assets() == 1
+    assert db.get("DongHoaDonDauVao", a["Ma"])["PhanLoai"] == dm.CHUA_PHAN_LOAI
+    assert [x["TenTS"] for x in s.assets()] == ["Máy in laser"]
 
 
 def test_old_auto_classification_is_flagged_after_upgrade_without_changing_it(company):

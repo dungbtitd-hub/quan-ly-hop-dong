@@ -250,6 +250,18 @@ class ContractService:
         if found:
             raise DuplicateWarning(what, found)
 
+    def _no_fake(self, kind: str, v: dict, ma: str | None) -> None:
+        """Cùng số, ngày, MST, tên đơn vị phát hành với hóa đơn đã có mà khác số tiền: hóa đơn khống, không lưu
+        (kể cả nhân viên bấm xác nhận). Khi sửa: chỉ xét nếu đổi số, ngày, người bán hoặc số tiền."""
+        if ma:
+            old = self.db.get(dupl.TABLE_OF[kind], ma)
+            keys = dupl.ID_FIELDS[kind] + dupl.MONEY_FIELDS
+            if old is not None and all(str(v.get(k, old[k]) or "") == str(old[k] or "") for k in keys):
+                return
+        found = dupl.fake_invoices(self.db, kind, v, ma)
+        if found:
+            raise ValidationError(dupl.fake_message(found))
+
     # ---- danh mục
     def contract_types(self) -> list[sqlite3.Row]:
         return self.db.active("LoaiHopDong", order="TenLoaiHD")
@@ -538,6 +550,7 @@ class ContractService:
         if hd["ChieuHopDong"] != "Đầu ra":
             raise ValidationError("Hóa đơn đầu ra phải gắn với hợp đồng đầu ra.")
         _fill_vat(v, "GiaTriSauThue")
+        self._no_fake("ra", v, ma)
         dup = self.db.one("SELECT 1 FROM HoaDonDauRa WHERE DaXoa = 0 AND COALESCE(KyHieuHD,'') = ? AND SoHoaDon = ?"
                           " AND Ma != ?", (v.get("KyHieuHD") or "", v["SoHoaDon"], ma or ""))
         if dup:
@@ -647,6 +660,7 @@ class ContractService:
         v["MaHopDong"] = v.get("MaHopDong") or None
         if v.get("NhomThue") not in TAX_GROUPS:
             v["NhomThue"] = guess_tax_group(v["VAT"])
+        self._no_fake("vao", v, ma)
         dup = self.db.one("SELECT 1 FROM HoaDonDauVao WHERE DaXoa = 0 AND MaThueNCC = ? AND COALESCE(KyHieuHD,'') = ?"
                           " AND SoHoaDonGoc = ? AND Ma != ?",
                           (v["MaThueNCC"], v.get("KyHieuHD") or "", v["SoHoaDonGoc"], ma or ""))

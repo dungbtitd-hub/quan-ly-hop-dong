@@ -627,6 +627,9 @@ class GeminiService:
         if not ln["TuDong"]:                       # kế toán đã chọn: Gemini không ghi đè
             self.db.update("DongHoaDonDauVao", ln["Ma"], {"GeminiTT": CL_DIFF, "GeminiGoiY": goi_y}, commit=False)
             return "khac"
+        if val["PhanLoai"] in dm.TAI_SAN:
+            # không tự đưa vào sổ TSCĐ / CCDC: chỉ gợi ý, dòng chờ kế toán phân loại
+            val = {"PhanLoai": dm.CHUA_PHAN_LOAI, "MaNhomDM": val["MaNhomDM"], "SoThang": None}
         v = dict(val, GeminiTT=CL_CHANGED, GeminiGoiY=goi_y, PLTruocGemini=json.dumps(cur, ensure_ascii=False),
                  TuDong=1)
         self.db.update("DongHoaDonDauVao", ln["Ma"], v, commit=False)

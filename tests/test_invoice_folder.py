@@ -5,11 +5,11 @@ from pathlib import Path
 from qlhd.core import gemini as gm
 from qlhd.core.assets import AssetService
 from qlhd.core.gemini import GeminiError, GeminiService
-from qlhd.core.invoice_folder import F_ADDED, F_COMPANION, F_EXISTS, F_REVIEW, SRC_GEMINI, InvoiceFolders
+from qlhd.core.invoice_folder import F_ADDED, F_COMPANION, F_CONFLICT, F_EXISTS, F_REVIEW, SRC_GEMINI, InvoiceFolders
 from tests.helpers import sample_data
 
 IN_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<HDon><DLHDon><TTChung><KHMSHDon>1</KHMSHDon><KHHDon>{kh}</KHHDon><SHDon>{so}</SHDon><NLap>2026-11-10</NLap>
+<HDon><DLHDon><TTChung><KHMSHDon>1</KHMSHDon><KHHDon>{kh}</KHHDon><SHDon>{so}</SHDon><NLap>{ngay}</NLap>
 </TTChung><NDHDon><NBan><Ten>{ban}</Ten><MST>{mst}</MST></NBan><NMua><Ten>Công ty Mua</Ten></NMua>
 <DSHHDVu><HHDVu><TChat>1</TChat><THHDVu>{hang}</THHDVu><SLuong>1</SLuong><DGia>{tien}</DGia><TSuat>10%</TSuat>
 <ThTien>{tien}</ThTien></HHDVu></DSHHDVu>
@@ -17,9 +17,10 @@ IN_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </DLHDon></HDon>"""
 
 
-def _xml(path, so, mst="0400000004", ban="Cửa hàng Tin học A", kh="C26TMA", hang="Giấy A4", tien=1_000_000):
+def _xml(path, so, mst="0400000004", ban="Cửa hàng Tin học A", kh="C26TMA", hang="Giấy A4", tien=1_000_000,
+         ngay="2026-11-10"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(IN_XML.format(so=so, mst=mst, ban=ban, kh=kh, hang=hang, tien=tien, vat=tien // 10,
+    path.write_text(IN_XML.format(so=so, ngay=ngay, mst=mst, ban=ban, kh=kh, hang=hang, tien=tien, vat=tien // 10,
                                   tong=tien + tien // 10), encoding="utf-8")
 
 
@@ -42,7 +43,8 @@ class FakeGemini:
 
 
 def _scan(f, kind, gem=None):
-    return f.process(kind, InvoiceFolders.read(kind, f.new_files(kind), gem, use_gemini=not f.first_scan(kind)))
+    return f.process(kind, InvoiceFolders.read(kind, f.new_files(kind), gem, use_gemini=not f.first_scan(kind),
+                                               xml_only=gem is None))
 
 
 def test_scan_only_new_files_and_pairs_xml_pdf(company, tmp_path):
@@ -89,8 +91,10 @@ def test_suspected_duplicate_and_unknown_contract_go_to_review(company, tmp_path
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(vao), "ra": str(ra)})
     _scan(f, "vao"), _scan(f, "ra")                       # lần đầu (thư mục trống)
-    # cùng người bán + số 88 nhưng khác ký hiệu → nghi trùng, không tự thêm
-    _xml(vao / "nghi_trung.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26X")
+    # cùng người bán + số 88 + cùng ngày mà khác số tiền → hóa đơn khống: cảnh báo, không nhập
+    _xml(vao / "nghi_trung.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26X", ngay="2026-02-10")
+    # cùng số 88, cùng người bán nhưng khác ngày → hóa đơn khác (số chạy lại năm sau): thêm bình thường
+    _xml(vao / "nam_sau.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K27X", ngay="2027-01-05")
     # hóa đơn đầu ra: người mua chưa có hợp đồng → Cần xem; người mua là CĐT (một hợp đồng) → tự thêm
     _xml(ra / "la.xml", 5, mst="0100000001")
     (ra / "la.xml").write_text((ra / "la.xml").read_text(encoding="utf-8").replace(
@@ -101,9 +105,10 @@ def test_suspected_duplicate_and_unknown_contract_go_to_review(company, tmp_path
         "<NMua><Ten>Công ty Mua</Ten></NMua>", "<NMua><Ten>Ban QLDA Hà Nội</Ten><MST>0100000001</MST></NMua>"),
         encoding="utf-8")
     r = _scan(f, "vao")
-    assert r["them"] == [] and r["can_xem"] == 1
+    assert len(r["them"]) == 1 and r["can_xem"] == 1
+    assert db.get("HoaDonDauVao", r["them"][0])["NgayNhanHD"][:10] == "2027-01-05"
     note = f.files("vao", F_REVIEW)[0]["GhiChu"]
-    assert note.startswith("Nghi trùng")
+    assert note.startswith("CẢNH BÁO HÓA ĐƠN KHỐNG") and "nghi_trung" in f.files("vao", F_REVIEW)[0]["DuongDan"]
     r = _scan(f, "ra")
     assert len(r["them"]) == 1 and r["can_xem"] == 1
     assert db.get("HoaDonDauRa", r["them"][0])["MaHopDong"] == d0["hd"]
@@ -148,7 +153,7 @@ def test_gemini_classify_auto_writes_keeps_manual_and_reverts(company):
     from qlhd.core.xml_invoice import parse_invoice
     cs = ContractService(db)
     for so, hang in ((1, "Dell XPS 9340 i7"), (2, "Hàng hóa XYZ không rõ"), (3, "Bút bi Thiên Long")):
-        d = parse_invoice(IN_XML.format(so=so, mst=f"060000000{so}", ban=f"NCC {so}", kh="C26T", hang=hang,
+        d = parse_invoice(IN_XML.format(ngay="2026-11-10", so=so, mst=f"060000000{so}", ban=f"NCC {so}", kh="C26T", hang=hang,
                                         tien=25_000_000, vat=2_500_000, tong=27_500_000).encode())
         cs.save_in_invoice({"SoHoaDonGoc": str(so), "TenNhaCungCap": f"NCC {so}", "MaThueNCC": d["MSTNguoiBan"],
                             "NgayNhanHD": "2026-11-10", "GiaTriTruocThue": 25_000_000, "VAT": 2_500_000,
@@ -174,7 +179,9 @@ def test_gemini_classify_auto_writes_keeps_manual_and_reverts(company):
     res = svc.classify(svc.unreviewed_lines(), gem)
     assert res == {"doi": 1, "dong_y": 0, "khong_chac": 1, "khac": 1}
     lap = db.get("DongHoaDonDauVao", lines["Dell XPS 9340 i7"]["Ma"])
-    assert lap["MaNhomDM"] == "TB02" and lap["PhanLoai"] == "CCDC" and lap["SoThang"] == 36 and lap["TuDong"] == 1
+    # 11/12/2026: Gemini chỉ gợi ý nhóm CCDC / TSCĐ, không tự đưa vào sổ: dòng chờ kế toán phân loại
+    assert lap["MaNhomDM"] == "TB02" and lap["PhanLoai"] == "Chưa phân loại" and lap["SoThang"] is None
+    assert lap["TuDong"] == 1
     assert lap["SuaTay"] is None                              # Gemini ghi là dữ liệu tự động
     pen2 = db.get("DongHoaDonDauVao", pen["Ma"])
     assert pen2["MaNhomDM"] == "CP04" and pen2["GeminiTT"] == gm.CL_DIFF   # không ghi đè lựa chọn của kế toán
@@ -182,7 +189,7 @@ def test_gemini_classify_auto_writes_keeps_manual_and_reverts(company):
     assert unk["GeminiTT"] == gm.CL_UNSURE and unk["PhanLoai"] == before["Hàng hóa XYZ không rõ"]["PhanLoai"]
     assert svc.unreviewed_lines() == [] and svc.state()[0] == "chua_cai"
     assert lap["GeminiTT"] == gm.CL_CHANGED
-    assert db.one("SELECT COUNT(*) c FROM TaiSan WHERE DaXoa = 0 AND MaDongHD = ?", (lap["Ma"],))["c"] == 1
+    assert db.one("SELECT COUNT(*) c FROM TaiSan WHERE DaXoa = 0 AND MaDongHD = ?", (lap["Ma"],))["c"] == 0
     assert svc.revert([lap["Ma"]]) == 1
     back = db.get("DongHoaDonDauVao", lap["Ma"])
     assert back["MaNhomDM"] is None and back["TuDong"] == 0 and back["SuaTay"]
@@ -275,21 +282,20 @@ def test_existing_invoices_only_link_file_conflict_and_rescan(company, tmp_path)
     _xml(vao / "201.xml", 201)
     _xml(vao / "202.xml", 202)                                         # số tiền khác hóa đơn đã nhập
     _xml(vao / "ban sao" / "201.xml", 201)
-    _xml(ra / "hd12.xml", 12, mst="0100000001", kh="1C26TAA")           # hóa đơn đầu ra đã có (C26TAA số 12)
+    _xml(ra / "hd12.xml", 12, mst="0100000001", kh="1C26TAA", ngay="2026-03-01", tien=50_000_000)  # đã có
     f.save_settings({"vao": str(vao), "ra": str(ra)})
     r = _scan(f, "vao")
-    assert r["co_san"] == 3 and r["lech"] == 0 and r["them"] == []
+    assert r["co_san"] == 2 and r["lech"] == 1 and r["them"] == []
     inv = db.get("HoaDonDauVao", a)
     assert inv["TepTuongDoi"] == "201.xml" and inv["MatHang"] == "kế toán đã sửa"
     st = {x["DuongDan"]: (x["TrangThai"], x["GhiChu"]) for x in f.files("vao")}
     assert st["ban sao/201.xml"][0] == F_EXISTS and "Bản sao" in st["ban sao/201.xml"][1]
-    # 27/11/2026: đã có trong phần mềm thì bỏ qua, giữ số liệu phần mềm, không đưa vào Cần xem
-    assert st["202.xml"][0] == F_EXISTS and "Tiền trước thuế 900.000 → 1.000.000" in st["202.xml"][1]
-    assert db.get("HoaDonDauVao", b)["GiaTriTruocThue"] == 900_000 and db.get("HoaDonDauVao", b)["TepTuongDoi"]
-    assert f.review_count() == 0
+    # 11/12/2026: cùng số, ngày, MST, tên đơn vị bán mà khác tiền = hóa đơn khống: cảnh báo, không nhập, giữ số liệu cũ
+    assert st["202.xml"][0] == F_CONFLICT and "KHỐNG" in st["202.xml"][1]
+    assert db.get("HoaDonDauVao", b)["GiaTriTruocThue"] == 900_000
+    assert f.review_count() == 1
     rr = _scan(f, "ra")
     assert rr["co_san"] == 1 and rr["them"] == [] and db.get("HoaDonDauRa", d0["inv"])["TepTuongDoi"] == "hd12.xml"
-    assert "Ngày lập 2026-03-01 → 2026-11-10" in f.files("ra", F_EXISTS)[0]["GhiChu"]
     # xóa bản sao khỏi thư mục: phần mềm quên file đó
     (vao / "ban sao" / "201.xml").unlink()
     assert f.prune("vao") == 1 and "ban sao/201.xml" not in {x["DuongDan"] for x in f.files("vao")}
@@ -302,8 +308,8 @@ def test_existing_invoices_only_link_file_conflict_and_rescan(company, tmp_path)
     again = f.recheck_files("vao", everything=True)
     items = InvoiceFolders.read("vao", again, cache=f.cache("vao", [x for x, _ in again]))
     r = f.process("vao", items)
-    assert r["them"] == [] and r["can_xem"] == 0 and db.get("HoaDonDauVao", a)["MatHang"] == "kế toán đã sửa"
-    assert {x["TrangThai"] for x in f.files("vao")} <= {F_ADDED, F_EXISTS}
+    assert r["them"] == [] and r["can_xem"] == 1 and db.get("HoaDonDauVao", a)["MatHang"] == "kế toán đã sửa"
+    assert {x["TrangThai"] for x in f.files("vao")} <= {F_ADDED, F_EXISTS, F_CONFLICT}
 
 
 def test_pdf_without_xml_goes_to_gemini_even_first_scan(company, tmp_path, monkeypatch):
@@ -329,11 +335,11 @@ def test_pdf_without_xml_goes_to_gemini_even_first_scan(company, tmp_path, monke
                               "tien_thue": 8_000, "tong_thanh_toan": 108_000, "thue_suat": "8%"})
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(root)})
-    items = InvoiceFolders.read("vao", f.new_files("vao"), gem, known=fo.known_keys(db, "vao"))
+    items = InvoiceFolders.read("vao", f.new_files("vao"), gem, known=fo.known_keys(db, "vao"), xml_only=False)
     # có Gemini: mọi PDF đều gửi Gemini đọc (kể cả PDF có lớp chữ, hóa đơn đã có)
     assert sorted(Path(c[1]).name for c in gem.calls) == ["co_san.pdf", "quet.pdf"]
     items = [it for it in items if Path(it.path).name == "quet.pdf"] + [
-        it for it in InvoiceFolders.read("vao", [x for x in f.new_files("vao") if x[0] == "co_san.pdf"], None)]
+        it for it in InvoiceFolders.read("vao", [x for x in f.new_files("vao") if x[0] == "co_san.pdf"], None, xml_only=False)]
     r = f.process("vao", items, auto_add=False)
     assert r["lan_dau"] and r["co_san"] == 1 and r["can_xem"] == 1
     rv = f.files("vao", F_REVIEW)[0]
@@ -341,7 +347,7 @@ def test_pdf_without_xml_goes_to_gemini_even_first_scan(company, tmp_path, monke
     # xét lại lần sau dùng số liệu đã đọc, không gửi Gemini nữa
     again = f.recheck_files("vao")
     n = len(gem.calls)
-    InvoiceFolders.read("vao", again, gem, cache=f.cache("vao", [x for x, _ in again]))
+    InvoiceFolders.read("vao", again, gem, cache=f.cache("vao", [x for x, _ in again]), xml_only=False)
     assert len(gem.calls) == n                                        # Gemini đã đọc rồi: không gửi lại
 
 
@@ -371,10 +377,10 @@ def test_gemini_full_fields_multi_rate_fees_discount():
     assert any("nhiều mức thuế" in n for n in notes)
 
 
-def test_pdf_and_xml_same_invoice_added_at_different_times_are_merged(company, tmp_path, monkeypatch):
-    """XML quét trước, PDF (tên khác) chép vào sau: PDF gắn kèm hóa đơn, không thêm trùng; ngược lại PDF trước,
-    XML sau: XML làm tệp chính, PDF thành tệp kèm."""
-    from qlhd.core import pdf_invoice
+def test_pdf_and_xml_same_invoice_added_at_different_times_are_merged(company, tmp_path):
+    """11/12/2026: mỗi hóa đơn gồm PDF + XML cùng tên, chỉ đọc số liệu từ XML. XML quét trước, PDF cùng tên chép vào
+    sau: PDF gắn kèm hóa đơn. PDF trước (chưa có XML): Cần xem "thiếu XML", không đọc PDF; XML cùng tên chép vào sau:
+    thêm hóa đơn từ XML, PDF thành tệp kèm. PDF khác tên, không có XML: Cần xem."""
     db = company["kt"].db
     sample_data(db)
     vao = tmp_path / "vao"
@@ -385,27 +391,25 @@ def test_pdf_and_xml_same_invoice_added_at_different_times_are_merged(company, t
     _xml(vao / "hd401.xml", 401, tien=4_000_000)
     r = _scan(f, "vao")
     ma = r["them"][0]
-    text = {"SoHoaDon": "0000401", "KyHieuHD": "C26TMA", "KyHieuMauSo": "1", "MSTNguoiBan": "0400000004",
-            "TenNguoiBan": "Cửa hàng Tin học A", "NgayLap": "2026-11-10", "GiaTriTruocThue": 4_000_000,
-            "VAT": 400_000, "GiaTriSauThue": 4_400_000, "MSTNguoiMua": "", "TenNguoiMua": "", "ThueSuatHD": "10%",
-            "MatHang": "Giấy A4"}
-    monkeypatch.setattr(pdf_invoice, "parse_invoice", lambda path: dict(text))
-    (vao / "ban in hoa don 401.pdf").write_bytes(b"%PDF-1.4")
+    (vao / "hd401.pdf").write_bytes(b"%PDF-1.4")
     r = _scan(f, "vao")
-    assert r["them"] == [] and r["can_xem"] == 0 and r["co_san"] == 1
+    assert r["them"] == [] and r["can_xem"] == 0
     inv = db.get("HoaDonDauVao", ma)
-    assert inv["TepTuongDoi"] == "hd401.xml" and json.loads(inv["TepKem"]) == ["ban in hoa don 401.pdf"]
-    assert {x["DuongDan"]: x["TrangThai"] for x in f.files("vao")}["ban in hoa don 401.pdf"] == F_COMPANION
+    assert inv["TepTuongDoi"] == "hd401.xml" and json.loads(inv["TepKem"]) == ["hd401.pdf"]
+    assert {x["DuongDan"]: x["TrangThai"] for x in f.files("vao")}["hd401.pdf"] == F_COMPANION
     # PDF trước, XML sau
-    text.update(SoHoaDon="402", GiaTriTruocThue=5_000_000, VAT=500_000, GiaTriSauThue=5_500_000)
-    (vao / "scan402.pdf").write_bytes(b"%PDF-1.4")
+    (vao / "402.pdf").write_bytes(b"%PDF-1.4")
+    (vao / "ban in khac ten.pdf").write_bytes(b"%PDF-1.4")
     r = _scan(f, "vao")
-    ma2 = r["them"][0]
-    assert db.get("HoaDonDauVao", ma2)["TepTuongDoi"] == "scan402.pdf"
+    assert r["them"] == [] and r["can_xem"] == 2
+    st = {x["DuongDan"]: (x["TrangThai"], x["GhiChu"]) for x in f.files("vao")}
+    assert st["402.pdf"][0] == F_REVIEW and "Thiếu file XML" in st["402.pdf"][1]
     _xml(vao / "402.xml", 402, tien=5_000_000)
     r = _scan(f, "vao")
+    ma2 = r["them"][0]
     inv = db.get("HoaDonDauVao", ma2)
-    assert r["them"] == [] and inv["TepTuongDoi"] == "402.xml" and json.loads(inv["TepKem"]) == ["scan402.pdf"]
+    assert inv["TepTuongDoi"] == "402.xml" and json.loads(inv["TepKem"]) == ["402.pdf"]
+    assert f.files("vao", F_REVIEW)[0]["DuongDan"] == "ban in khac ten.pdf"
 
 
 def test_gemini_extract_retries_when_cut_and_drops_unsupported_thinking(tmp_path, monkeypatch):
@@ -506,7 +510,7 @@ def test_gemini_reads_files_in_parallel_and_retries_quota(company, tmp_path, mon
                     state["now"] -= 1
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(root)})
-    items = InvoiceFolders.read("vao", f.new_files("vao"), Gem(), force_gemini=True)
+    items = InvoiceFolders.read("vao", f.new_files("vao"), Gem(), force_gemini=True, xml_only=False)
     assert state["max"] > 1                                 # gửi song song
     assert len(items) == 6 and all(it.data and not it.error for it in items)   # file bị hết hạn mức đã thử lại
     assert sorted(it.data["SoHoaDon"] for it in items) == [f"7{i}" for i in range(6)]
@@ -525,7 +529,7 @@ def test_user_gemini_read_of_review_files_adds_new_and_links_existing(company, t
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(root)})
     # lần quét đầu, Gemini chưa cài: cả hai file vào Cần xem
-    f.process("vao", InvoiceFolders.read("vao", f.new_files("vao"), None))
+    f.process("vao", InvoiceFolders.read("vao", f.new_files("vao"), None, xml_only=False))
     assert len(f.files("vao", F_REVIEW)) == 2
     old = db.one("SELECT * FROM HoaDonDauVao WHERE DaXoa = 0 AND MaThueNCC != '' LIMIT 1")
     reads = {"moi.pdf": {"la_hoa_don": True, "ky_hieu": "C26TMM", "so_hoa_don": "4321", "ngay_lap": "2026-11-12",
@@ -541,7 +545,7 @@ def test_user_gemini_read_of_review_files_adds_new_and_links_existing(company, t
             return dict(reads[Path(path).name])
     rows = f.files("vao", F_REVIEW)
     files = [(r["DuongDan"], str(f.full_path("vao", r["DuongDan"]))) for r in rows]
-    items = InvoiceFolders.read("vao", files, Gem(), cache=f.cache("vao", [x for x, _ in files]), force_gemini=True)
+    items = InvoiceFolders.read("vao", files, Gem(), cache=f.cache("vao", [x for x, _ in files]), force_gemini=True, xml_only=False)
     r = f.process("vao", items, user_asked=True)
     assert len(r["them"]) == 1 and r["co_san"] == 1 and r["can_xem"] == 0
     new = db.get("HoaDonDauVao", r["them"][0])
@@ -595,7 +599,7 @@ def test_skipped_and_kept_files_not_reported_again_after_rescan(company, tmp_pat
     f.save_settings({"vao": str(vao)})
     _scan(f, "vao")
     st = {x["DuongDan"]: x["TrangThai"] for x in f.files("vao")}
-    assert st["202.xml"] == fo.F_EXISTS and st["doc_nham.xml"] == F_REVIEW
+    assert st["202.xml"] == F_CONFLICT and st["doc_nham.xml"] == F_REVIEW     # khác tiền: cảnh báo khống
     f.set_status("vao", ["202.xml"], F_EXISTS, note=fo.NOTE_KEEP)       # như bấm "Bỏ qua" ở giao diện
     f.set_status("vao", ["doc_nham.xml"], fo.F_SKIP, note=fo.NOTE_SKIP)
     assert f.review_count() == 0
@@ -666,13 +670,13 @@ def test_gemini_reread_of_conflict_pdf_clears_misread(company, tmp_path, monkeyp
     monkeypatch.setattr(pdf_invoice, "parse_invoice", lambda p: dict(wrong))
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(root)})
-    f.process("vao", InvoiceFolders.read("vao", f.new_files("vao"), None))
-    assert f.files("vao")[0]["TrangThai"] == F_EXISTS                # đã có: bỏ qua, không Cần xem
+    f.process("vao", InvoiceFolders.read("vao", f.new_files("vao"), None, xml_only=False))
+    assert f.files("vao")[0]["TrangThai"] == F_CONFLICT              # đọc nhầm tiền: cảnh báo, không nhập
     gem = FakeGemini(extract={"la_hoa_don": True, "ky_hieu": "C26MGG", "so_hoa_don": "487863", "ngay_lap": "2026-01-10",
                               "ten_nguoi_ban": "NCC H", "mst_nguoi_ban": "0600000006", "tien_truoc_thue": 3_268_250,
                               "tien_thue": 261_460, "tong_thanh_toan": 3_529_710, "thue_suat": "8%"})
     files = [(r["DuongDan"], str(f.full_path("vao", r["DuongDan"]))) for r in f.files("vao")]
-    items = InvoiceFolders.read("vao", files, gem, cache=f.cache("vao", [x for x, _ in files]), force_gemini=True)
+    items = InvoiceFolders.read("vao", files, gem, cache=f.cache("vao", [x for x, _ in files]), force_gemini=True, xml_only=False)
     f.process("vao", items, user_asked=True)
     assert gem.calls and f.files("vao")[0]["TrangThai"] == F_EXISTS
     assert db.get("HoaDonDauVao", ma)["GiaTriTruocThue"] == 3_268_250
@@ -693,7 +697,7 @@ def test_pdf_always_gemini_except_when_xml_of_same_invoice(company, tmp_path, mo
                               "tien_thue": 10_000, "tong_thanh_toan": 110_000, "thue_suat": "10%"})
     f = InvoiceFolders(db)
     f.save_settings({"vao": str(root)})
-    items = InvoiceFolders.read("vao", f.new_files("vao"), gem)
+    items = InvoiceFolders.read("vao", f.new_files("vao"), gem, xml_only=False)
     assert [Path(c[1]).name for c in gem.calls] == ["le.pdf"]
     xml = [it for it in items if it.rel == "hd901.xml"][0]
     assert xml.kem == ["hd901.pdf"]                                     # mở được cả file PDF gốc
@@ -770,3 +774,75 @@ def test_review_xml_is_reread_fresh_when_adding(company, tmp_path):
     v = f.fresh_values("vao", "hd.xml")
     assert v["MatHang"] == "Bàn làm việc" and v["_Dong"] and v["GiaTriTruocThue"] == 2_000_000
     assert v["TepTuongDoi"] == "hd.xml"
+
+
+def test_second_machine_after_sync_skips_known_files_without_reading(company, tmp_path):
+    """11/12/2026: chỉ máy kế toán nhập hóa đơn. Máy Giám đốc nhận đồng bộ rồi quét thư mục của mình (cùng tên file):
+    tên file đi theo hóa đơn nên chỉ gắn nơi chứa file, không đọc lại, không thêm, không cảnh báo; file kế toán đã
+    bỏ qua thì máy Giám đốc cũng bỏ qua. File đang Cần xem mà nay đã có hóa đơn (vừa nhận đồng bộ) thì thôi báo.
+    Chỉ khi bấm "Quét lại toàn bộ" mới đọc lại."""
+    from qlhd.core import invoice_folder as fo
+    from qlhd.core.sync import SyncService
+    kt, gd = company["kt"], company["gd"]
+    sample_data(kt.db)
+    k_dir, g_dir = tmp_path / "kt_vao", tmp_path / "gd_vao"
+    for root in (k_dir, g_dir):
+        _xml(root / "Q4" / "hd601.xml", 601, tien=6_000_000)
+        (root / "Q4" / "hd601.pdf").write_bytes(b"%PDF-1.4")
+        _xml(root / "Q4" / "hd602.xml", 602, mst="")                  # thiếu MST người bán → Cần xem
+    fk = InvoiceFolders(kt.db)
+    fk.save_settings({"vao": str(k_dir)})
+    r = _scan(fk, "vao")
+    assert len(r["them"]) == 1 and r["can_xem"] == 1
+    fk.set_status("vao", ["Q4/hd602.xml"], fo.F_SKIP, note=fo.NOTE_SKIP)   # kế toán bỏ qua
+    # máy Giám đốc quét trước khi nhận đồng bộ: hd601 chưa có → Cần xem (đang tắt tự thêm trên máy này)
+    fg = InvoiceFolders(gd.db)
+    fg.save_settings({"vao": str(g_dir)})
+    gd.db.set_setting(fo.K_AUTO_ADD, "0")
+    r = _scan(fg, "vao")
+    assert r["them"] == [] and fg.review_count() == 2
+    p = tmp_path / "g.qlhd"
+    SyncService(kt.db, kt.dir, kt.acc).export_package(p, "dongbo-2026", user=kt.user)
+    d = SyncService(gd.db, gd.dir, gd.acc)
+    assert d.apply(d.read_package(p, "dongbo-2026"), user=gd.user)["loi"] == 0
+    # quét sau khi nhận: không đọc file nào, không thêm, hết Cần xem
+    assert fg.skip_known("vao") == 2
+    assert fg.new_files("vao") == [] and fg.recheck_files("vao") == []
+    assert fg.review_count() == 0
+    st = {x["DuongDan"]: x["TrangThai"] for x in fg.files("vao")}
+    assert st == {"Q4/hd601.xml": fo.F_EXISTS, "Q4/hd601.pdf": F_COMPANION, "Q4/hd602.xml": fo.F_SKIP}
+    assert gd.db.one("SELECT COUNT(*) c FROM HoaDonDauVao WHERE SoHoaDonGoc = '601' AND DaXoa = 0")["c"] == 1
+    # file mới cùng tên đã biết chép vào máy Giám đốc: bỏ qua luôn, không đọc
+    _xml(g_dir / "Q5" / "hd601.xml", 601, tien=6_000_000)
+    assert fg.skip_known("vao") == 1 and fg.new_files("vao") == []
+    # lệnh "Quét lại toàn bộ" thì mới đọc lại (file đã bỏ qua giữ nguyên)
+    again = {rel for rel, _ in fg.recheck_files("vao", everything=True)}
+    assert "Q4/hd601.xml" in again and "Q4/hd602.xml" not in again
+
+
+def test_fake_invoice_blocked_on_save_and_open_both_files(company, tmp_path):
+    """Cùng số + ngày + MST + tên đơn vị bán mà khác tiền: hóa đơn khống, chặn không cho lưu (kể cả đã xác nhận).
+    Khác ngày: hóa đơn khác. Bộ tệp gốc gồm PDF và XML cùng tên."""
+    import pytest
+    from qlhd.core import duplicates as dupl
+    from qlhd.core.contracts import ContractService
+    from qlhd.core.contracts import ValidationError
+    db = company["kt"].db
+    sample_data(db)
+    cs = ContractService(db)
+    base = {"SoHoaDonGoc": "00900", "TenNhaCungCap": "Cửa hàng Tin học A", "MaThueNCC": "0400000004",
+            "NgayNhanHD": "2026-11-10", "GiaTriTruocThue": 1_000_000, "VAT": 100_000}
+    cs.save_in_invoice(dict(base))
+    with pytest.raises(ValidationError) as e:
+        cs.save_in_invoice(dict(base, SoHoaDonGoc="900", GiaTriTruocThue=2_000_000, VAT=200_000,
+                                **{dupl.CONFIRM_KEY: True}))
+    assert dupl.FAKE_TITLE in str(e.value)
+    cs.save_in_invoice(dict(base, NgayNhanHD="2026-12-01", KyHieuHD="C26TBB", GiaTriTruocThue=2_000_000, VAT=200_000,
+                            **{dupl.CONFIRM_KEY: True}))                # khác ngày: hóa đơn khác, lưu được
+    root = tmp_path / "vao"
+    _xml(root / "hd903.xml", 903)
+    (root / "hd903.pdf").write_bytes(b"%PDF-1.4")
+    f = InvoiceFolders(db)
+    f.save_settings({"vao": str(root)})
+    ma = _scan(f, "vao")["them"][0]
+    assert [p.name for p in f.both_files("vao", db.get("HoaDonDauVao", ma))] == ["hd903.pdf", "hd903.xml"]

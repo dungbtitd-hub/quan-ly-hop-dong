@@ -218,6 +218,10 @@ def suspect_match(table: str, incoming: dict, local: dict) -> tuple[bool, bool, 
         suspect = {"so", "mst"} <= hit and ("ten" in hit or not all(names))
     else:
         suspect = "so" in hit
+    # một hóa đơn = cùng số + cùng ngày (+ người bán): khác ngày là hóa đơn khác (số chạy lại mỗi năm)
+    days = [str(spec["ngay"][1](x) or "")[:10] for x in (incoming, local)]
+    if all(days) and days[0] != days[1]:
+        suspect = False
     strong = suspect and "tien" in hit
     return suspect, strong, [spec[k][0] for k in spec if k in hit]
 

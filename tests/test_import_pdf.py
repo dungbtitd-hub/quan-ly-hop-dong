@@ -92,6 +92,8 @@ def test_excel_duplicate_invoice_numbers(company, tmp_path):
     assert len(duplicate_invoice_rows(rows)) == 3
     rows[2].force = True
     res = import_rows(db, rows)
-    # khác số là hóa đơn khác (số 99 lưu luôn); C25TAA số 12 cùng số với hóa đơn đã có (cùng đơn vị xuất): chờ rà soát
-    assert res["Hóa đơn đầu ra"] == 2
-    assert [x[0] for x in res["trung"]] == ["Hóa đơn dòng 3"]
+    # khác số là hóa đơn khác (số 99 lưu luôn); số 12 cùng ngày, cùng đơn vị xuất với hóa đơn đã có mà khác tiền:
+    # hóa đơn khống, không nhập dù đã chọn nhập (11/12/2026)
+    assert res["Hóa đơn đầu ra"] == 1 and res["trung"] == []
+    assert [e.split(":")[0] for e in res["loi"]] == ["Hóa đơn dòng 3", "Hóa đơn dòng 4"]
+    assert all("KHỐNG" in e for e in res["loi"])

@@ -168,10 +168,13 @@ def read_invoice_file(parent, path: str) -> dict | None:
 def dup_marks(db, kind: str) -> dict[str, str]:
     """Hóa đơn nghi trùng (đầu vào: cùng số + cùng tên, MST người bán; đầu ra: cùng số) -> chữ hiện ở cột Nghi trùng."""
     from ..core import dup_review as dr
+    from ..core.duplicates import money_diff
     out = {}
     for g in dr.scan(db, "hoa_don_ra" if kind == "ra" else "hoa_don_vao"):
+        fake = any(money_diff(g.rows[0], r) for r in g.rows[1:])
         for r in g.rows:
-            out[r["Ma"]] = f"⚠ Trùng ({len(g.rows)} hóa đơn cùng số)"
+            out[r["Ma"]] = (f"⛔ KHỐNG? cùng số, ngày, đơn vị phát hành mà khác tiền ({len(g.rows)} bản)" if fake
+                            else f"⚠ Trùng ({len(g.rows)} bản cùng số, cùng ngày)")
     return out
 
 

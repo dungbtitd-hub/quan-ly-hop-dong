@@ -668,6 +668,7 @@ class MainWindow(QMainWindow):
             msg = f"Đã nhận {r.nhan} gói đồng bộ ({r.ban_ghi} bản ghi)" + (
                 f", {r.cho_chon} bản ghi cần chọn ở màn Đồng bộ" if r.cho_chon else "") + "."
             self.statusBar().showMessage(msg, 20_000)
+            self._skip_synced_files()
             self.refresh_all()
         elif r.loi:
             self.statusBar().showMessage("Đồng bộ tự động: " + r.loi[0], 20_000)
@@ -736,6 +737,18 @@ class MainWindow(QMainWindow):
     def invoice_folder(self, tab: int = 1) -> None:
         InvoiceFolderDialog(self.ctx, self, tab=tab, scanner=self.scanner).exec()
         self.refresh_all()
+
+    def _skip_synced_files(self) -> None:
+        """Vừa nhận hóa đơn từ máy khác (kèm tên file): file cùng tên trong thư mục hóa đơn máy này chỉ ghi nhận nơi
+        chứa, không đọc lại, không còn ở Cần xem."""
+        from ..core.invoice_folder import KINDS, InvoiceFolders
+        try:
+            f = InvoiceFolders(self.ctx.db)
+            for kind in KINDS:
+                if f.root(kind):
+                    f.skip_known(kind)
+        except Exception:  # noqa: BLE001 - tự động: không làm gián đoạn người dùng
+            pass
 
     def _restart_scan_timer(self) -> None:
         from ..core.invoice_folder import InvoiceFolders

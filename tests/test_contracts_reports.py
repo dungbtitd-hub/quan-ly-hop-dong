@@ -302,15 +302,16 @@ def test_duplicate_checks_other_data(company):
         cs.save_task({"MaHopDong": d["hd"], "TenNoiDungCV": "khảo  sát"})
     with pytest.raises(DuplicateWarning):
         cs.save_partner({"TenDoiTac": "ban qlda  hà nội", "VaiTroDoiTac": "Chủ đầu tư"})
-    with pytest.raises(DuplicateWarning):             # cùng số, cùng tiền nhưng khác ký hiệu
+    with pytest.raises(DuplicateWarning):             # cùng số, cùng ngày, cùng tiền nhưng khác ký hiệu
         cs.save_out_invoice({"KyHieuHD": "C26TBB", "SoHoaDon": "0012", "MaHopDong": d["hd"],
-                             "NgayXuatHD": "2026-03-05", "GiaTriTruocThue": 50_000_000, "VAT": 5_000_000})
+                             "NgayXuatHD": "2026-03-01", "GiaTriTruocThue": 50_000_000, "VAT": 5_000_000})
     with pytest.raises(DuplicateWarning):
         cs.save_contract({"ThoiGianThucHien": 6, "SoHopDong": "02/2026/HĐTV", "TenHopDong": "Thiết kế trường học",
                           "ChieuHopDong": "Đầu ra", "MaDoiTac": d["cdt"], "NgayKy": "2026-02-01"})
     with pytest.raises(DuplicateWarning):
         cs.save_in_invoice({"KyHieuHD": "K26X", "SoHoaDonGoc": "88", "TenNhaCungCap": "Công ty Vật tư X",
-                            "MaThueNCC": "0200000002", "NgayNhanHD": "2026-02-11", "GiaTriTruocThue": 1})
+                            "MaThueNCC": "0200000002", "NgayNhanHD": "2026-02-10", "GiaTriTruocThue": 10_000_000,
+                            "VAT": 1_000_000})
     # sửa bản ghi đã có không bị hỏi
     t = cs.tasks(d["hd"])[0]
     cs.save_task(dict(t, GhiChuCV="sửa"), t["Ma"])
@@ -417,11 +418,11 @@ def test_dup_review_groups_ignore_and_overpaid(company):
     cs.save_payment({"MaHopDong": hd, "NgayThanhToan": "2026-04-05", "SoTien": 5_000_000, **ok})
     assert len(dr.scan(db, "thanh_toan")) == 1
     # các loại khác
-    cs.save_out_invoice({"KyHieuHD": "C26TBB", "SoHoaDon": "0012", "MaHopDong": hd, "NgayXuatHD": "2026-03-05",
+    cs.save_out_invoice({"KyHieuHD": "C26TBB", "SoHoaDon": "0012", "MaHopDong": hd, "NgayXuatHD": "2026-03-01",
                          "GiaTriTruocThue": 50_000_000, "VAT": 5_000_000, **ok})
     assert len(dr.scan(db, "hoa_don_ra")) == 1
     cs.save_in_invoice({"SoHoaDonGoc": "88", "TenNhaCungCap": "Công ty Vật tư X", "MaThueNCC": "0200000002",
-                        "NgayNhanHD": "2026-02-11", "GiaTriTruocThue": 1, "VAT": 0, **ok})
+                        "NgayNhanHD": "2026-02-10", "GiaTriTruocThue": 10_000_000, "VAT": 1_000_000, **ok})
     assert len(dr.scan(db, "hoa_don_vao")) == 1
     cs.save_partner({"TenDoiTac": "ban qlda  hà nội", **ok})
     assert len(dr.scan(db, "doi_tac")) == 1

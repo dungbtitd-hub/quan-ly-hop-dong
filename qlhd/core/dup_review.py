@@ -138,8 +138,8 @@ def _scan(db, kind: str, fdb=None) -> list[Group]:
             " WHERE i.DaXoa = 0 AND i.TinhChatHD != 'Đã hủy' ORDER BY i.NgayTao, i.Ma")]
 
         def keys(r):
-            so = _digits(r["SoHoaDon"])          # khác số là hóa đơn khác, chỉ gom khi cùng số
-            return [(("so", so) if so else None, "cùng số hóa đơn")]
+            so = _digits(r["SoHoaDon"])          # một hóa đơn = cùng số + cùng ngày (khác ngày là hóa đơn khác)
+            return [(("so", so, (r["NgayXuatHD"] or "")[:10]) if so else None, "cùng số, cùng ngày hóa đơn")]
         return [Group(kind, f"Hóa đơn số {g[0]['SoHoaDon']} · {fmt_money(g[0]['GiaTriSauThue'])} đ", g)
                 for g in _group(rows, keys)]
     if kind == "hoa_don_vao":
@@ -153,8 +153,8 @@ def _scan(db, kind: str, fdb=None) -> list[Group]:
             if not mst:
                 return []
             # khác số là hóa đơn khác: chỉ gom khi cùng số + cùng MST + cùng tên người bán
-            return [(("so", mst, so, seller_name(r["TenNhaCungCap"])) if so else None,
-                     "cùng số hóa đơn, tên và MST người bán")]
+            return [(("so", mst, so, seller_name(r["TenNhaCungCap"]), (r["NgayNhanHD"] or "")[:10]) if so else None,
+                     "cùng số, ngày hóa đơn, tên và MST người bán")]
         return [Group(kind, f"{g[0]['TenNhaCungCap']} · hóa đơn {g[0]['SoHoaDonGoc']}", g) for g in _group(rows, keys)]
     if kind == "hop_dong":
         rows = [dict(r) for r in db.query(

@@ -122,9 +122,12 @@ class FileActions:
     def menu(self, rows: list[dict], gemini: bool = True) -> QMenu:
         m = QMenu(self.parent)
         one = rows[0] if len(rows) == 1 else None
-        m.addAction("Mở tệp gốc (XML xem ngay trong phần mềm)", lambda: self.open(one)).setEnabled(one is not None)
+        main = self.folders.resolve(self.kind, one) if one is not None else None
+        label = ("Mở XML (xem ngay trong phần mềm)" if main is not None and main.suffix.lower() == ".xml"
+                 else "Mở PDF / ảnh" if main is not None else "Mở tệp gốc")
+        m.addAction(label, lambda: self.open(one)).setEnabled(one is not None)
         if one is not None and self.folders.companion(self.kind, one) is not None:
-            m.addAction("Mở tệp PDF / ảnh đi kèm", lambda: self.open_companion(one))
+            m.addAction("Mở PDF / ảnh", lambda: self.open_companion(one))
         m.addAction("Mở thư mục chứa", lambda: self.open_folder(one)).setEnabled(one is not None)
         m.addAction("Sao chép tên file", lambda: self.copy(rows, False)).setEnabled(bool(rows))
         m.addAction("Sao chép đường dẫn", lambda: self.copy(rows, True)).setEnabled(bool(rows))
@@ -814,7 +817,10 @@ class FolderSettingsDialog(QDialog):
         self.auto_class.setChecked(g["tu_phan_loai"])
         self.auto_read = QCheckBox("Tự động đọc mọi file PDF / ảnh bằng Gemini (chỉ bỏ qua file đã có XML)")
         self.auto_read.setChecked(g["doc_anh"])
-        for b in (self.auto_check, self.auto_class, self.auto_read):
+        # 11/12/2026: không nhờ AI đọc hóa đơn nữa (đọc không chuẩn); chỉ đọc số liệu từ XML
+        self.auto_read.setChecked(False)
+        self.auto_read.setVisible(False)
+        for b in (self.auto_check, self.auto_class):
             f.addRow(b)
         f.addRow(hint("Khóa API lưu mã hóa, chỉ dùng trên máy này, không đi theo gói đồng bộ. Gemini chỉ đọc nội dung "
                       "tệp hóa đơn, không tra cứu được trên trang của cơ quan thuế. Mất kết nối thì phần mềm vẫn làm "
@@ -1105,7 +1111,10 @@ class InvoiceFolderDialog(QDialog):
         b_folder = button("Mở thư mục chứa", self.open_folder)
         b_copy = button("Sao chép tên file", self.copy_names)
         b_set = button("Cài đặt…", self.settings)
-        lay.addLayout(toolbar(self.b_add, self.b_skip, self.b_apply, self.b_read, self.b_check, b_open, b_folder,
+        # 11/12/2026: chỉ đọc số liệu từ XML, không nhờ AI đọc PDF / ảnh: ẩn nút đọc bằng Gemini
+        self.b_read.setVisible(False)
+        self.b_check.setVisible(False)
+        lay.addLayout(toolbar(self.b_add, self.b_skip, self.b_apply, b_open, b_folder,
                               b_copy, "stretch", self.b_scan, self.b_rescan, b_set))
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.button(QDialogButtonBox.Close).setText("Đóng")

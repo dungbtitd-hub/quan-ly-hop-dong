@@ -50,15 +50,15 @@ def _quiet(monkeypatch, *modules):
 def test_scan_folder_list_columns_and_export_pdf(qtbot, ctx, tmp_path, monkeypatch):
     from pypdf import PdfReader
 
-    from qlhd.core.invoice_folder import F_REVIEW, InvoiceFolders
+    from qlhd.core.invoice_folder import InvoiceFolders
     from qlhd.ui import invoice_files as ifl
     from qlhd.ui.invoice_files import ExportPdfDialog, InvoiceFolderDialog, Scanner
     from qlhd.ui.invoices_page import InvoicesPage
 
     shown = _quiet(monkeypatch, ifl)
     root = tmp_path / "vao"
-    # cùng số 88, cùng người bán với hóa đơn đã có: nghi trùng, để Cần xem
-    _xml(root / "2026" / "hd_cu.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26X")
+    # cùng số 88, cùng ngày, cùng người bán với hóa đơn đã có mà khác tiền: cảnh báo hóa đơn khống, để Cần xem
+    _xml(root / "2026" / "hd_cu.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26X", ngay="2026-02-10")
     f = InvoiceFolders(ctx.db)
     f.save_settings({"vao": str(root)})
     sc = Scanner(ctx)
@@ -102,7 +102,7 @@ def test_scan_folder_list_columns_and_export_pdf(qtbot, ctx, tmp_path, monkeypat
     d = InvoiceFolderDialog(ctx, None, tab=1)
     qtbot.addWidget(d)
     review = d.tables[1].rows
-    assert [r["Ten"] for r in review] == ["hd_cu.xml"] and review[0]["TrangThai"] == F_REVIEW
+    assert [r["Ten"] for r in review] == ["hd_cu.xml"] and "KHỐNG" in review[0]["GhiChu"]
     assert [r["Ten"] for r in d.tables[0].rows] == ["hd_moi.xml"]
     d.tables[1].selectRow(0)
     d.skip()
@@ -185,16 +185,14 @@ def test_auto_sync_tab_and_sync_now(qtbot, ctx, tmp_path, monkeypatch):
     win.close()
 
 
-def test_scan_button_on_invoice_page_and_gemini_read_in_folder_dialog(qtbot, ctx, tmp_path, monkeypatch):
-    from qlhd.core import gemini as gm
+def test_scan_button_on_invoice_page_and_no_ai_reading(qtbot, ctx, tmp_path, monkeypatch):
     from qlhd.core.invoice_folder import InvoiceFolders
     from qlhd.ui import invoice_files as ifl
     from qlhd.ui import invoices_page as ip
     from qlhd.ui.invoice_files import InvoiceFolderDialog
     from qlhd.ui.invoices_page import InvoicesPage
-    from tests.test_invoice_folder import FakeGemini
 
-    shown = _quiet(monkeypatch, ifl, ip)
+    _quiet(monkeypatch, ifl, ip)
     root = tmp_path / "vao"
     root.mkdir()
     f = InvoiceFolders(ctx.db)
@@ -204,27 +202,20 @@ def test_scan_button_on_invoice_page_and_gemini_read_in_folder_dialog(qtbot, ctx
     opened = []
     monkeypatch.setattr(page, "open_folder_dialog", lambda: opened.append(1))
     assert page.b_scan.isEnabled()
-    _xml(root / "hd88.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26T")   # đã có trong phần mềm
+    _xml(root / "hd88.xml", 88, mst="0200000002", ban="Công ty Vật tư X", kh="K26T", ngay="2026-02-10",
+         tien=10_000_000)                                               # đã có trong phần mềm, số liệu giống
     page.scan_now()
     qtbot.waitUntil(lambda: page.b_scan.isEnabled(), timeout=10_000)
-    assert f.files("vao")[0]["TrangThai"] == "co_san" and not opened  # đã có (số tiền khác): bỏ qua, không hỏi
-    # ảnh chưa đọc được (chưa cài Gemini lúc quét) → bấm Đọc bằng Gemini
+    assert f.files("vao")[0]["TrangThai"] == "co_san" and not opened  # đã có: bỏ qua, không hỏi
+    # 11/12/2026: ảnh / PDF không có XML cùng tên: không đọc, không nhờ AI; để Cần xem "thiếu XML"
     (root / "anh.jpg").write_bytes(b"\xff\xd8\xff")
     page.scan_now()
     qtbot.waitUntil(lambda: page.b_scan.isEnabled(), timeout=10_000)
-    gem = FakeGemini(extract={"la_hoa_don": True, "ky_hieu": "C26TQQ", "so_hoa_don": "55", "ngay_lap": "2026-11-12",
-                              "ten_nguoi_ban": "Quán C", "mst_nguoi_ban": "0700000007", "tien_truoc_thue": 100_000,
-                              "tien_thue": 8_000, "tong_thanh_toan": 108_000, "thue_suat": "8%"})
-    monkeypatch.setattr(gm.GeminiService, "configured", lambda self: True)
-    monkeypatch.setattr(gm.GeminiService, "client", lambda self: gem)
     d = InvoiceFolderDialog(ctx, None, tab=1)
     qtbot.addWidget(d)
-    names = [r["Ten"] for r in d.tables[1].rows]
-    d.tables[1].selectRow(names.index("anh.jpg"))
-    d.gemini()
-    qtbot.waitUntil(lambda: d.b_read.isEnabled(), timeout=10_000)
-    assert [c[0] for c in gem.calls][:1] == ["doc"] and any("Gemini đã đọc xong" in x for x in shown)
-    assert ctx.db.one("SELECT * FROM HoaDonDauVao WHERE SoHoaDonGoc = '55'") is not None
+    rows = {r["Ten"]: r for r in d.tables[1].rows}
+    assert "Thiếu file XML" in rows["anh.jpg"]["GhiChu"]
+    assert not d.b_read.isVisibleTo(d) and not d.b_check.isVisibleTo(d)
 
 
 def test_xml_viewer_inside_app_exports_pdf(qtbot, ctx, tmp_path, monkeypatch):
@@ -252,3 +243,4 @@ def test_xml_viewer_inside_app_exports_pdf(qtbot, ctx, tmp_path, monkeypatch):
     ctx.db.update("HoaDonDauVao", inv["Ma"], {"DuongDanTep": str(p)})
     FileActions(ctx, "vao", None).open(dict(ctx.db.get("HoaDonDauVao", inv["Ma"])))
     assert seen == ["hd.xml"] and not ext
+

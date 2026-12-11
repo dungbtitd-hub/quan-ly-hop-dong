@@ -251,7 +251,7 @@ def line_flag(r: dict, dup: dict | None = None) -> tuple[str | None, str]:
     if not r.get("TuDong"):
         return None, ""             # kế toán đã phân loại / bấm "Xác nhận đúng": thôi cảnh báo
     if dup is not None:
-        return "trung", (f"Cùng số hóa đơn {dup.get('SoHoaDonGoc')}, cùng tên và MST người bán với một hóa đơn "
+        return "trung", (f"Cùng số hóa đơn {dup.get('SoHoaDonGoc')}, cùng ngày, cùng tên và MST người bán với một hóa đơn "
                          "đã nhập: kiểm tra nhập trùng.")
     if pl in (dm.TSCD, dm.CCDC) and dm.near_threshold(unit):
         return "nguong", (f"Đơn giá {unit:,.0f} đ sát ngưỡng 30 triệu: xác nhận là CCDC hay TSCĐ.").replace(",", ".")
@@ -340,6 +340,7 @@ class AssetService:
                              "(SELECT 1 FROM DongHoaDonDauVao d WHERE d.MaHoaDon = h.Ma AND d.DaXoa = 0)")
         for r in rows:
             self.ensure_lines(r["Ma"])
+        self.unpush_auto_assets()            # kể cả dòng nhận từ máy bản cũ qua gói đồng bộ
         self.renumber_ccdc()                 # kể cả tài sản nhận từ máy khác qua gói đồng bộ
         return len(rows)
 
@@ -349,8 +350,34 @@ class AssetService:
             kq = dm.KetQua(dm.CHUA_PHAN_LOAI, None, None)
         else:
             kq = dm.classify(ten, unit, co_hop_dong=bool(inv["MaHopDong"]))
+        if kq.phan_loai in dm.TAI_SAN:
+            # 11/12/2026: phần mềm không tự đưa vào sổ TSCĐ / CCDC (khấu hao, phân bổ): chỉ gợi ý nhóm, dòng nằm ở
+            # mục chờ phân loại để kế toán chọn
+            return {"PhanLoai": dm.CHUA_PHAN_LOAI, "MaNhomDM": kq.nhom.ma if kq.nhom else None, "SoThang": None,
+                    "TuDong": 1}
         return {"PhanLoai": kq.phan_loai, "MaNhomDM": kq.nhom.ma if kq.nhom else None, "SoThang": kq.so_thang,
                 "TuDong": 1}
+
+    def unpush_auto_assets(self) -> int:
+        """Dòng hóa đơn phần mềm đã tự xếp vào TSCĐ / CCDC (chưa ai xác nhận, tài sản chưa ai sửa trong sổ): trả về mục
+        chờ phân loại, giữ nhóm làm gợi ý, gỡ tài sản tự sinh khỏi sổ."""
+        n = 0
+        for ln in self.db.query("SELECT * FROM DongHoaDonDauVao WHERE DaXoa = 0 AND TuDong = 1 AND PhanLoai IN (?, ?, ?)",
+                                dm.TAI_SAN):
+            ts = self.db.one("SELECT * FROM TaiSan WHERE MaDongHD = ? AND DaXoa = 0", (ln["Ma"],))
+            if ts is not None and "SuaTay" in ts.keys() and ts["SuaTay"]:
+                continue                              # tài sản đã có người sửa trong sổ: giữ nguyên
+            with self.db.auto():
+                self.db.update("DongHoaDonDauVao", ln["Ma"], {"PhanLoai": dm.CHUA_PHAN_LOAI, "SoThang": None},
+                               commit=False)
+            inv = self.db.get("HoaDonDauVao", ln["MaHoaDon"])
+            if inv is not None:
+                self._sync_asset(self.db.get("DongHoaDonDauVao", ln["Ma"]), inv)
+            n += 1
+        if n:
+            self.renumber_ccdc(commit=False)
+            self.db.conn.commit()
+        return n
 
     def _add_line(self, inv, ln: dict) -> str:
         v = {"MaHoaDon": inv["Ma"], "STT": ln.get("STT", 1), "TenHang": ln["TenHang"], "DVT": ln.get("DVT") or None,
@@ -405,7 +432,8 @@ class AssetService:
             # khác số hóa đơn là hóa đơn khác (kể cả nội dung, số tiền, ngày giống hệt, vd. khám sức khỏe từng người):
             # chỉ nghi trùng khi cùng số hóa đơn + cùng MST + cùng tên người bán
             so = _digits(r.get("SoHoaDonGoc"))
-            key = ((r.get("MaThueNCC") or "").strip(), seller_name(r.get("TenNhaCungCap")), so)
+            key = ((r.get("MaThueNCC") or "").strip(), seller_name(r.get("TenNhaCungCap")), so,
+                   str(r.get("NgayNhanHD") or "")[:10])
             other = seen.get(key)
             dup = other if other and other["MaHoaDon"] != r["MaHoaDon"] and so and key[0] else None
             seen.setdefault(key, r)

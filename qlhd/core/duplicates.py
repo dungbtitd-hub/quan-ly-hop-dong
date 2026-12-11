@@ -45,7 +45,7 @@ def signature(ids) -> str:
 
 # Đánh dấu "không trùng" hóa đơn làm trước quy tắc mới (cùng số + cùng đơn vị bán) là theo quy tắc cũ (giống nội dung):
 # bỏ, để các cặp cùng số, cùng người bán hiện lại.
-INVOICE_RULE_SINCE = {"hoa_don_ra": "2026-11-25", "hoa_don_vao": "2026-11-25"}
+INVOICE_RULE_SINCE = {"hoa_don_ra": "2026-12-11", "hoa_don_vao": "2026-12-11"}
 
 
 def ignored(db, kind: str) -> set[str]:
@@ -145,7 +145,7 @@ def out_invoices(db, v: dict, ma: str | None = None) -> list[str]:
     if not so:
         return out
     for r in db.query("SELECT * FROM HoaDonDauRa WHERE DaXoa = 0 AND Ma != ? AND TinhChatHD != 'Đã hủy'", (ma or "",)):
-        if _digits(r["SoHoaDon"]) == so:
+        if same_invoice("ra", v, dict(r)):
             out.append(f"Hóa đơn đầu ra {r['KyHieuHD'] or ''} số {r['SoHoaDon']} ngày {fmt_date(r['NgayXuatHD'])}: "
                        f"{_money(r['GiaTriSauThue'])} – cùng số hóa đơn")
     return out[:LIMIT]
@@ -170,6 +170,71 @@ def same_seller(a: dict, b: dict) -> bool:
     return not na or not nb or na == nb
 
 
+# ---- một hóa đơn là duy nhất (chủ phần mềm chốt 11/12/2026)
+# Hóa đơn của một đơn vị phát hành chạy số liên tục: cùng số + cùng ngày + cùng MST + cùng tên đơn vị phát hành thì
+# luôn là MỘT hóa đơn. Bốn thông tin đó giống nhau mà nội dung (số tiền) khác nhau là hóa đơn khống: cảnh báo, không
+# nhập. Khác ngày (số hóa đơn chạy lại mỗi năm / ký hiệu mới) là hóa đơn khác.
+ID_FIELDS = {"vao": ("SoHoaDonGoc", "NgayNhanHD", "MaThueNCC", "TenNhaCungCap"), "ra": ("SoHoaDon", "NgayXuatHD")}
+MONEY_FIELDS = ("GiaTriTruocThue", "VAT", "GiaTriSauThue")
+TABLE_OF = {"vao": "HoaDonDauVao", "ra": "HoaDonDauRa"}
+
+
+def _day(x) -> str:
+    return str(x or "")[:10]
+
+
+def same_invoice(kind: str, a: dict, b: dict) -> bool:
+    """Cùng một hóa đơn: cùng số + cùng ngày (+ cùng MST, tên người bán với hóa đơn đầu vào; đầu ra do công ty mình
+    phát hành). Thiếu ngày ở một bên thì chỉ xét các thông tin còn lại."""
+    so_f, day_f = ID_FIELDS[kind][:2]
+    so = _digits(a.get(so_f))
+    if not so or so != _digits(b.get(so_f)):
+        return False
+    da, db_ = _day(a.get(day_f)), _day(b.get(day_f))
+    if da and db_ and da != db_:
+        return False
+    return kind == "ra" or same_seller(a, b)
+
+
+def money_diff(a: dict, b: dict) -> list[str]:
+    """Các số tiền khác nhau giữa hai bản ghi cùng một hóa đơn (lệch quá 2 đ; bỏ qua ô để trống / bằng 0)."""
+    labels = {"GiaTriTruocThue": "tiền trước thuế", "VAT": "tiền thuế", "GiaTriSauThue": "tổng thanh toán"}
+    out = []
+    for f in MONEY_FIELDS:
+        x, y = int(a.get(f) or 0), int(b.get(f) or 0)
+        if x and y and abs(x - y) > 2:
+            out.append(f"{labels[f]} {fmt_money(y)} ≠ {fmt_money(x)}")
+    return out
+
+
+def fake_invoices(db, kind: str, v: dict, ma: str | None = None) -> list[str]:
+    """Hóa đơn đã có cùng số, ngày, MST, tên đơn vị phát hành mà khác số tiền (hóa đơn khống) với giá trị v."""
+    sql = f"SELECT * FROM {TABLE_OF[kind]} WHERE DaXoa = 0 AND Ma != ?"
+    if kind == "ra":
+        sql += " AND TinhChatHD != 'Đã hủy'"
+    out = []
+    for r in db.query(sql, (ma or "",)):
+        r = dict(r)
+        if same_invoice(kind, v, r):
+            diff = money_diff(v, r)
+            if diff:
+                so = r.get(ID_FIELDS[kind][0])
+                who = f" của {r.get('TenNhaCungCap')} (MST {r.get('MaThueNCC')})" if kind == "vao" else ""
+                out.append(f"Hóa đơn số {so}{who} ngày {fmt_date(r.get(ID_FIELDS[kind][1]))} đã có trong phần mềm "
+                           f"với số tiền khác: " + "; ".join(diff))
+    return out[:LIMIT]
+
+
+FAKE_TITLE = "CẢNH BÁO HÓA ĐƠN KHỐNG"
+FAKE_HINT = ("Cùng số, cùng ngày, cùng MST và tên đơn vị phát hành thì phải là một hóa đơn; nội dung khác nhau là hóa "
+             "đơn khống hoặc dữ liệu đã nhập sai. Không nhập hóa đơn này: kiểm tra lại với file XML gốc, sửa hoặc xóa "
+             "bản đang sai trong phần mềm.")
+
+
+def fake_message(found: list[str]) -> str:
+    return f"{FAKE_TITLE}\n\n" + "\n".join(f"• {m}" for m in found) + f"\n\n{FAKE_HINT}"
+
+
 def in_invoices(db, v: dict, ma: str | None = None) -> list[str]:
     """Hóa đơn đầu vào: chỉ nghi trùng khi cùng số hóa đơn + cùng tên + cùng MST người bán.
     Khác số là hóa đơn khác (vd. nhiều hóa đơn khám sức khỏe giống hệt nội dung), không cảnh báo."""
@@ -179,9 +244,9 @@ def in_invoices(db, v: dict, ma: str | None = None) -> list[str]:
     if not mst or not so:
         return out
     for r in db.query("SELECT * FROM HoaDonDauVao WHERE DaXoa = 0 AND Ma != ?", (ma or "",)):
-        if _digits(r["SoHoaDonGoc"]) == so and same_seller(v, dict(r)):
+        if same_invoice("vao", v, dict(r)):
             out.append(f"Hóa đơn đầu vào {r['KyHieuHD'] or ''} số {r['SoHoaDonGoc']} của {r['TenNhaCungCap']} ngày "
-                       f"{fmt_date(r['NgayNhanHD'])}: {_money(r['GiaTriSauThue'])} – cùng số hóa đơn, tên và MST người bán")
+                       f"{fmt_date(r['NgayNhanHD'])}: {_money(r['GiaTriSauThue'])} – cùng số, ngày hóa đơn, tên và MST người bán")
     return out[:LIMIT]
 
 
